@@ -1,0 +1,1100 @@
+<!DOCTYPE html>
+<!--
+  akin-assistant — a self-hosted, browser-based voice Q&A robot
+  "Akin" = Autonomous Knowledge Interaction Node (default robot name; renamable in Settings)
+
+  Copyright (C) 2026 the akin-assistant contributors
+
+  This program is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+  Version 2.9.0  (keep in sync with APP_VERSION in the script below; bump on every edit)
+
+  Changelog:
+    2.9.0  Fixed "stop" not being recognized when said as a separate
+           follow-up after the name (e.g. "Akin" ... pause ... "stop"). The
+           stop check only ran at the moment the wake word was detected;
+           it's now also checked when a "waiting for your question" session
+           finalizes, so a delayed "stop" is caught too instead of being
+           searched for as a question.
+    2.8.0  Fixed "<name>, stop" being unreliable with the speaker audible: the
+           mic often picks up a few trailing words of the robot's own voice
+           bleeding in right after "stop" (before playback actually cuts
+           off), which failed the old exact-match check. Now matches "stop"
+           etc. as a prefix, ignoring whatever noise follows it.
+    2.7.0  Settings-panel help text now shows the robot's current name in its
+           examples instead of always saying "Akin" after a rename. Also
+           fixed the header subtitle being overwritten with a version string
+           instead of keeping the "autonomous knowledge interaction node"
+           backronym.
+    2.6.0  "<name>, stop" (and similar phrases: quiet, cancel, never mind,
+           that's enough) now just halts playback instead of being sent off
+           as a search query for "stop".
+    2.5.0  The 900-character spoken-answer cap (a leftover guard from before
+           the TTS stall fix) was still truncating genuinely long answers.
+           Raised the default ceiling to 2500 characters and exposed it as
+           an adjustable "Maximum spoken answer length" setting.
+    2.4.0  Fixed long spoken answers going silent partway through — a known
+           Chrome/ChromeOS bug stalls speechSynthesis on long utterances
+           (~15s+) unless it's periodically nudged awake, so speak() now
+           does that automatically. Also: the spoken-text length limit now
+           trims at the last full sentence instead of cutting mid-word.
+    2.3.0  Added a "Listening patience" setting: how long Akin waits in
+           silence before deciding you're done talking. Previously fixed at
+           1.4s, which could cut off a question if the person paused to think
+           after the wake word or mic press. Now adjustable in Settings.
+    2.2.0  Moved the mic button and typed-question input above the exchange
+           log instead of below it, so they stay visible and reachable
+           without scrolling as the conversation grows.
+    2.1.0  Fixed wake-word listening not starting: enabling it in Settings now
+           starts the background session immediately instead of relying on a
+           side effect of the confirmation speech. Added a watchdog that
+           restarts the session if Chrome's recognizer silently stalls (a
+           known browser issue with continuous mode), and added debug-log
+           visibility into every wake-engine start/skip/restart decision.
+    2.0.0  Renamed project to akin-assistant; default robot name changed from
+           ROBBI to Akin. GPLv3 license header added. No functional changes.
+    1.3.0  Optional conversation logging: each Q&A can be POSTed to akin-server.py
+           and appended to a daily JSONL file on the server. Off by default.
+    1.2.0  Optional greeting snapshots: when enabled and served by akin-server.py,
+           the frame that triggered a greeting is POSTed to /snapshot and saved
+           server-side. Off by default.
+    1.1.0  Newest exchange now appears at the top of the log (question above its
+           answer, older exchanges fade below).
+    1.0.0  Voice Q&A robot: wake word + configurable name, pause-tolerant listening,
+           presence greeting via on-device person detection, debug log, and pluggable
+           answer providers (DuckDuckGo/Wikipedia, Claude, Google, Custom URL, Local AI).
+-->
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Akin — Talking Robot Assistant</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#0E1526;
+  --panel:#17203A;
+  --panel-2:#1E2947;
+  --line:#2A3760;
+  --mint:#7FE3C4;
+  --cyan:#64D8E8;
+  --amber:#FFB454;
+  --text:#E8EEF9;
+  --muted:#8CA0C4;
+  --danger:#FF6B7A;
+  --green:#6EE7A0;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  background:radial-gradient(1200px 700px at 50% -10%, #16224400, #0B1120 70%), var(--bg);
+  color:var(--text);
+  font-family:'IBM Plex Sans',system-ui,sans-serif;
+  display:flex;flex-direction:column;align-items:center;
+  min-height:100vh;padding:16px;
+}
+h1,button,.label,.chip,.state-label{font-family:'Chakra Petch',system-ui,sans-serif}
+header{width:100%;max-width:760px;display:flex;align-items:center;justify-content:space-between;padding:4px 2px 10px}
+h1{font-size:1.05rem;letter-spacing:.14em;color:var(--mint)}
+h1 span{color:var(--muted);font-weight:500;letter-spacing:.06em;font-size:.8rem;display:block;margin-top:2px}
+#gearBtn{background:none;border:1px solid var(--line);color:var(--muted);border-radius:10px;padding:8px 12px;cursor:pointer;font-size:.8rem;letter-spacing:.08em}
+#gearBtn:hover,#gearBtn:focus-visible{color:var(--text);border-color:var(--muted)}
+button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+
+/* ---------- robot ---------- */
+#stage{width:100%;max-width:760px;display:flex;flex-direction:column;align-items:center}
+#robot{width:min(320px,72vw);margin-top:6px}
+.state-label{margin-top:10px;font-size:.75rem;letter-spacing:.22em;color:var(--muted);text-transform:uppercase}
+.state-label[data-state="listening"]{color:var(--green)}
+.state-label[data-state="thinking"]{color:var(--cyan)}
+.state-label[data-state="speaking"]{color:var(--amber)}
+
+/* eyes blink */
+.eye{transform-origin:center;animation:blink 5.5s infinite}
+@keyframes blink{0%,92%,100%{transform:scaleY(1)}95%{transform:scaleY(.08)}}
+/* antenna glow by state */
+#antennaTip{transition:fill .3s, filter .3s}
+body[data-state="idle"] #antennaTip{fill:#7a6a3f}
+body[data-state="listening"] #antennaTip{fill:var(--green);filter:drop-shadow(0 0 6px var(--green));animation:pulse 1.2s infinite}
+body[data-state="thinking"] #antennaTip{fill:var(--cyan);filter:drop-shadow(0 0 6px var(--cyan));animation:pulse .7s infinite}
+body[data-state="speaking"] #antennaTip{fill:var(--amber);filter:drop-shadow(0 0 8px var(--amber))}
+@keyframes pulse{50%{opacity:.4}}
+/* mouth equalizer bars */
+.mbar{transform-origin:center bottom;transform:scaleY(.25);transition:transform .12s;fill:var(--amber)}
+@media (prefers-reduced-motion: reduce){
+  .eye,#antennaTip{animation:none !important}
+  .mbar{transition:none}
+}
+
+/* ---------- transcript ---------- */
+#log{width:100%;max-width:640px;margin-top:14px;display:flex;flex-direction:column;gap:10px;min-height:90px;max-height:46vh;overflow-y:auto}
+.exchange{display:flex;flex-direction:column;gap:8px}
+.exchange:not(:first-child){opacity:.55;padding-top:10px;border-top:1px dashed var(--line)}
+.bubble{border-radius:14px;padding:10px 14px;line-height:1.45;font-size:.95rem;max-width:92%}
+.you{align-self:flex-end;background:var(--panel-2);border:1px solid var(--line)}
+.bot{align-self:flex-start;background:#12331f00;border:1px solid #2c5a4a;background:linear-gradient(180deg,#14262b,#101d2a)}
+.bot .src{display:block;margin-top:6px;font-size:.72rem;color:var(--muted);letter-spacing:.05em}
+.bubble.err{border-color:#6b3a44;color:#ffd7db}
+
+/* ---------- controls ---------- */
+#controls{width:100%;max-width:640px;display:flex;gap:10px;align-items:center;margin-top:16px}
+#micBtn{
+  flex:0 0 auto;width:74px;height:74px;border-radius:50%;border:2px solid var(--mint);
+  background:radial-gradient(circle at 35% 30%, #1e3a44, #14232e);color:var(--mint);
+  font-size:1.6rem;cursor:pointer;transition:transform .1s, box-shadow .2s;
+}
+#micBtn:hover{transform:scale(1.04)}
+body[data-state="listening"] #micBtn{box-shadow:0 0 0 6px rgba(110,231,160,.15),0 0 24px rgba(110,231,160,.4);border-color:var(--green);color:var(--green)}
+#typedForm{flex:1;display:flex;gap:8px}
+#typed{flex:1;background:var(--panel);border:1px solid var(--line);border-radius:12px;color:var(--text);padding:12px 14px;font-size:.95rem;font-family:inherit}
+#typed::placeholder{color:#5d7096}
+#askBtn,#stopBtn{border:1px solid var(--line);background:var(--panel-2);color:var(--text);border-radius:12px;padding:0 16px;cursor:pointer;font-size:.85rem;letter-spacing:.05em}
+#stopBtn{color:var(--danger);border-color:#54364a;display:none}
+body[data-state="speaking"] #stopBtn{display:block}
+.hint{margin-top:10px;font-size:.75rem;color:var(--muted)}
+.hint kbd{border:1px solid var(--line);border-radius:5px;padding:1px 6px;font-family:inherit}
+
+/* ---------- settings drawer ---------- */
+#overlay{position:fixed;inset:0;background:rgba(5,9,18,.6);opacity:0;pointer-events:none;transition:opacity .2s}
+#drawer{
+  position:fixed;top:0;right:0;height:100%;width:min(400px,100%);background:var(--panel);
+  border-left:1px solid var(--line);padding:20px;overflow-y:auto;transform:translateX(102%);
+  transition:transform .25s ease;z-index:20;
+}
+body.settings-open #drawer{transform:none}
+body.settings-open #overlay{opacity:1;pointer-events:auto}
+#drawer h2{font-family:'Chakra Petch';font-size:.95rem;letter-spacing:.12em;color:var(--mint);margin-bottom:4px}
+#drawer p.note{font-size:.78rem;color:var(--muted);margin-bottom:16px;line-height:1.5}
+fieldset{border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:16px}
+legend{font-size:.72rem;letter-spacing:.18em;color:var(--muted);padding:0 8px;text-transform:uppercase;font-family:'Chakra Petch'}
+.label{display:block;font-size:.78rem;color:var(--muted);margin:10px 0 4px;letter-spacing:.05em}
+input[type=text],input[type=password],select{
+  width:100%;background:var(--bg);border:1px solid var(--line);border-radius:9px;
+  color:var(--text);padding:9px 11px;font-size:.85rem;font-family:inherit
+}
+.provider-row{display:flex;flex-wrap:wrap;gap:8px}
+.chip{border:1px solid var(--line);border-radius:999px;padding:7px 14px;background:none;color:var(--muted);cursor:pointer;font-size:.8rem;letter-spacing:.05em}
+.chip[aria-pressed=true]{border-color:var(--mint);color:var(--mint);background:rgba(127,227,196,.08)}
+.provider-fields{display:none;margin-top:6px}
+.provider-fields.active{display:block}
+.provider-fields p{font-size:.75rem;color:var(--muted);line-height:1.5;margin-top:8px}
+#saveBtn{width:100%;padding:12px;border-radius:12px;border:none;background:var(--mint);color:#0A2019;font-weight:700;letter-spacing:.08em;cursor:pointer;font-size:.9rem}
+#closeDrawer{position:absolute;top:14px;right:14px;background:none;border:none;color:var(--muted);font-size:1.3rem;cursor:pointer}
+input[type=range]{width:100%}
+.row2{display:flex;gap:10px}.row2>div{flex:1}
+.check{display:flex;align-items:center;gap:8px;font-size:.85rem;color:var(--text);margin-bottom:6px;cursor:pointer}
+.check input{width:16px;height:16px;accent-color:var(--mint)}
+
+/* ---------- camera preview ---------- */
+#camWrap{display:none;position:fixed;bottom:14px;left:14px;z-index:5;text-align:center}
+#cam{width:96px;border-radius:10px;border:2px solid var(--line);display:block;transform:scaleX(-1)}
+#camWrap span{font-size:.62rem;letter-spacing:.14em;color:var(--green);font-family:'Chakra Petch'}
+#camWrap.person #cam{border-color:var(--green)}
+
+/* ---------- debug panel ---------- */
+#dbgPanel{display:none;width:100%;max-width:640px;margin-top:14px;border:1px solid var(--line);border-radius:12px;background:#0A1120;overflow:hidden}
+.dbg-head{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line)}
+.dbg-head span{font-family:'Chakra Petch';font-size:.7rem;letter-spacing:.2em;color:var(--amber);flex:1}
+.dbg-head button{background:none;border:1px solid var(--line);color:var(--muted);border-radius:7px;padding:4px 10px;font-size:.7rem;cursor:pointer;letter-spacing:.08em}
+.dbg-head button:hover{color:var(--text)}
+#dbgOut{margin:0;padding:10px 12px;max-height:180px;overflow:auto;font:11px/1.5 ui-monospace,Menlo,Consolas,monospace;color:#9fd6b8;white-space:pre-wrap;word-break:break-all}
+</style>
+</head>
+<body data-state="idle">
+
+<header>
+  <h1>AKIN<span>autonomous knowledge interaction node</span></h1>
+  <button id="gearBtn" aria-label="Open settings">⚙ SETTINGS</button>
+</header>
+
+<div id="stage">
+  <!-- Robot -->
+  <svg id="robot" viewBox="0 0 300 250" role="img" aria-label="Robot face">
+    <!-- antenna -->
+    <line x1="150" y1="38" x2="150" y2="14" stroke="var(--line)" stroke-width="5" stroke-linecap="round"/>
+    <circle id="antennaTip" cx="150" cy="12" r="8"/>
+    <!-- ears -->
+    <rect x="18" y="105" width="16" height="46" rx="8" fill="var(--panel-2)" stroke="var(--line)" stroke-width="2"/>
+    <rect x="266" y="105" width="16" height="46" rx="8" fill="var(--panel-2)" stroke="var(--line)" stroke-width="2"/>
+    <!-- head -->
+    <rect x="38" y="40" width="224" height="180" rx="34" fill="var(--panel)" stroke="var(--line)" stroke-width="3"/>
+    <!-- face screen -->
+    <rect x="58" y="60" width="184" height="140" rx="22" fill="#0A1322" stroke="#223052" stroke-width="2"/>
+    <!-- eyes -->
+    <g class="eye"><ellipse cx="112" cy="112" rx="17" ry="21" fill="var(--cyan)"/><circle cx="118" cy="105" r="5.5" fill="#DFFCFF"/></g>
+    <g class="eye" style="animation-delay:.12s"><ellipse cx="188" cy="112" rx="17" ry="21" fill="var(--cyan)"/><circle cx="194" cy="105" r="5.5" fill="#DFFCFF"/></g>
+    <!-- cheeks -->
+    <circle cx="84" cy="146" r="7" fill="#FF8FA3" opacity=".35"/>
+    <circle cx="216" cy="146" r="7" fill="#FF8FA3" opacity=".35"/>
+    <!-- mouth: equalizer -->
+    <g id="mouth">
+      <rect class="mbar" x="118" y="150" width="9" height="30" rx="4"/>
+      <rect class="mbar" x="132" y="150" width="9" height="30" rx="4"/>
+      <rect class="mbar" x="146" y="150" width="9" height="30" rx="4"/>
+      <rect class="mbar" x="160" y="150" width="9" height="30" rx="4"/>
+      <rect class="mbar" x="174" y="150" width="9" height="30" rx="4"/>
+    </g>
+  </svg>
+  <div class="state-label" id="stateLabel" data-state="idle">READY — PRESS THE MIC AND ASK ME SOMETHING</div>
+
+  <div id="controls">
+    <button id="micBtn" aria-label="Hold to talk">🎤</button>
+    <form id="typedForm">
+      <input id="typed" type="text" autocomplete="off" placeholder="…or type a question">
+      <button id="askBtn" type="submit">ASK</button>
+      <button id="stopBtn" type="button">STOP</button>
+    </form>
+  </div>
+  <div class="hint">Tap the mic (or press <kbd>Space</kbd>) and speak. Answers come from the source picked in ⚙ Settings.</div>
+
+  <div id="log" aria-live="polite"></div>
+
+  <div id="dbgPanel">
+    <div class="dbg-head"><span>DEBUG LOG</span><button id="dbgCopy" type="button">COPY</button><button id="dbgClear" type="button">CLEAR</button></div>
+    <pre id="dbgOut"></pre>
+  </div>
+</div>
+
+<div id="camWrap"><video id="cam" muted playsinline></video><span>👁 WATCHING</span></div>
+
+<!-- Settings -->
+<div id="overlay"></div>
+<aside id="drawer" aria-label="Settings">
+  <button id="closeDrawer" aria-label="Close settings">✕</button>
+  <h2>ANSWER SOURCE</h2>
+  <p class="note">Pick where the robot gets its answers. Settings save on this device only.</p>
+
+  <fieldset>
+    <legend>Robot</legend>
+    <label class="label" for="botName">Robot name</label>
+    <input type="text" id="botName" placeholder="Akin">
+    <label class="check" style="margin-top:10px"><input type="checkbox" id="wakeOn"> Listen for its name (wake word)</label>
+    <p style="font-size:.75rem;color:var(--muted);line-height:1.5;margin-top:6px">
+      Say the name to interrupt an answer mid-sentence, or ask hands-free in one breath: “<span class="nm-ex">Akin</span>, what's the weather?”.
+      Say “<span class="nm-ex">Akin</span>, stop” (or quiet/cancel/never mind) to just halt playback without asking anything new.
+      Tip: the mic can pick up the robot's own voice from the speaker, which makes name/stop detection less reliable
+      at high volume — lowering the speaker or using headphones/a directional mic gives the cleanest results.
+      This keeps the microphone open whenever the robot is idle or talking, which streams audio to the browser's
+      speech service — leave it off if that's a concern. Tip: write {name} in the greeting phrase below and it fills
+      in automatically.
+    </p>
+    <label class="label" for="pauseMs" style="margin-top:12px">Listening patience — pause before I stop listening: <span id="pauseVal">1.4</span>s</label>
+    <input type="range" id="pauseMs" min="700" max="3000" step="100">
+    <p style="font-size:.75rem;color:var(--muted);line-height:1.5;margin-top:6px">
+      How long a silence <span class="nm-ex">Akin</span> waits for before deciding you're done talking. Raise this if a question ever gets
+      cut off while you pause to think; lower it for snappier back-and-forth in a quiet room.
+    </p>
+  </fieldset>
+
+  <fieldset>
+    <legend>Provider</legend>
+    <div class="provider-row" id="providerRow">
+      <button type="button" class="chip" data-p="ddg">DuckDuckGo</button>
+      <button type="button" class="chip" data-p="claude">Claude AI</button>
+      <button type="button" class="chip" data-p="google">Google</button>
+      <button type="button" class="chip" data-p="custom">Custom URL</button>
+      <button type="button" class="chip" data-p="local">Local AI</button>
+    </div>
+
+    <div class="provider-fields" data-p="ddg">
+      <p><strong style="color:var(--green)">No setup needed.</strong> Uses DuckDuckGo Instant Answers, and falls back to Wikipedia for people, places, and things. Best for factual questions like “who is Marie Curie” or “what is a volcano”.</p>
+    </div>
+
+    <div class="provider-fields" data-p="claude">
+      <label class="label" for="claudeKey">Anthropic API key</label>
+      <input type="password" id="claudeKey" placeholder="sk-ant-…">
+      <label class="label" for="claudeModel">Model</label>
+      <select id="claudeModel">
+        <option value="claude-haiku-4-5-20251001">Claude Haiku (fast, cheapest)</option>
+        <option value="claude-sonnet-4-6">Claude Sonnet (smarter)</option>
+      </select>
+      <p>Full conversational AI — understands anything and remembers the chat. Needs a paid API key from console.anthropic.com. The key is stored only in this browser; use on trusted machines.</p>
+    </div>
+
+    <div class="provider-fields" data-p="google">
+      <label class="label" for="gKey">Google API key</label>
+      <input type="password" id="gKey" placeholder="AIza…">
+      <label class="label" for="gCx">Search engine ID (cx)</label>
+      <input type="text" id="gCx" placeholder="a1b2c3…">
+      <p>Uses Google Programmable Search (free: 100 searches/day). Create a key at console.cloud.google.com and a search engine at programmablesearchengine.google.com, then paste both here. The robot reads the top result aloud.</p>
+    </div>
+
+    <div class="provider-fields" data-p="custom">
+      <label class="label" for="customUrl">Request URL — use {query} where the question goes</label>
+      <input type="text" id="customUrl" placeholder="https://example.com/api?q={query}">
+      <label class="label" for="customPath">Answer field in JSON reply (optional, e.g. data.answer)</label>
+      <input type="text" id="customPath" placeholder="leave blank for plain text">
+      <p>Sends a GET request to your own service and speaks the reply. If the reply is JSON, give the path to the text field; otherwise the raw text is read aloud.</p>
+    </div>
+
+    <div class="provider-fields" data-p="local">
+      <label class="label" for="localUrl">Server address</label>
+      <input type="text" id="localUrl" placeholder="http://192.168.1.50:11434">
+      <label class="label" for="localModel">Model name</label>
+      <input type="text" id="localModel" placeholder="llama3.1:8b">
+      <label class="label" for="localKey">API key (only if your server requires one)</label>
+      <input type="password" id="localKey" placeholder="usually blank for home servers">
+      <p>Talks to any OpenAI-compatible server: Ollama, LM Studio, llama.cpp, vLLM, or a cloud endpoint. Give the base address — /v1/chat/completions is added automatically. Remembers the conversation like the Claude provider.</p>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Voice</legend>
+    <label class="label" for="voiceSel">Robot voice</label>
+    <select id="voiceSel"></select>
+    <div class="row2">
+      <div>
+        <label class="label" for="rate">Speed <span id="rateVal">1.0</span></label>
+        <input type="range" id="rate" min="0.6" max="1.4" step="0.1" value="1">
+      </div>
+      <div>
+        <label class="label" for="pitch">Pitch <span id="pitchVal">1.1</span></label>
+        <input type="range" id="pitch" min="0.6" max="1.6" step="0.1" value="1.1">
+      </div>
+    </div>
+    <label class="label" for="maxChars" style="margin-top:12px">Maximum spoken answer length: <span id="maxCharsVal">2500</span> characters (~<span id="maxCharsSec">30</span>s)</label>
+    <input type="range" id="maxChars" min="300" max="4000" step="100">
+    <p style="font-size:.75rem;color:var(--muted);line-height:1.5;margin-top:6px">
+      Long answers are trimmed to the last full sentence within this limit, never mid-word. Raise it for full
+      Wikipedia-style summaries; lower it if you'd rather <span class="nm-ex">Akin</span> keep things brief.
+    </p>
+  </fieldset>
+
+  <fieldset>
+    <legend>Presence</legend>
+    <label class="check"><input type="checkbox" id="camOn"> Greet people the camera sees</label>
+    <label class="label" for="greeting">Greeting phrase</label>
+    <input type="text" id="greeting" placeholder="Hi there! I'm {name}. What would you like to know?">
+    <label class="check" style="margin-top:10px"><input type="checkbox" id="snapOn"> Save a photo of who it greets</label>
+    <p style="font-size:.75rem;color:var(--muted);line-height:1.5;margin-top:8px">
+      Uses the webcam with an on-device AI model (TensorFlow.js) — video is analyzed locally and never uploaded.
+      When someone new appears, the robot says the greeting and opens the microphone so they can reply.
+      A small preview in the corner shows whenever the camera is on. First start downloads the model (~6&nbsp;MB), so give it a few seconds.
+      The photo option needs the page to be served by akin-server.py; each greeting saves one frame to the server's
+      snapshots folder on your own machine. If people will be photographed, tell them — especially kids.
+    </p>
+  </fieldset>
+
+  <fieldset>
+    <legend>Debug &amp; Logging</legend>
+    <label class="check"><input type="checkbox" id="debugOn"> Show debug log</label>
+    <label class="check" style="margin-top:8px"><input type="checkbox" id="logOn"> Log conversations to the server</label>
+    <p style="font-size:.75rem;color:var(--muted);line-height:1.5;margin-top:6px">The debug log shows every step under the chat: what was heard, how the question was cleaned, which URLs were called, and what came back. API keys are masked. Use COPY to paste the log when reporting a problem. Conversation logging needs the page served by akin-server.py; each question and answer is appended to a daily file in the server's conversations folder on your own machine. If you log people's questions, tell them.</p>
+  </fieldset>
+
+  <button id="saveBtn">SAVE SETTINGS</button>
+</aside>
+
+<script>
+/* ---------------- state & settings ---------------- */
+const APP_VERSION = '2.9.0'; // bump on every edit; mirror in the header comment
+const $ = s => document.querySelector(s);
+const defaults = { provider:'ddg', claudeKey:'', claudeModel:'claude-haiku-4-5-20251001',
+  gKey:'', gCx:'',
+  customUrl:'', customPath:'',
+  voiceURI:'', rate:1, pitch:1.1,
+  name:'Akin', wakeOn:false, pauseMs:1400, maxSpokenChars:2500,
+  localUrl:'', localModel:'', localKey:'',
+  camOn:false, snapOn:false, greeting:"Hi there! I'm {name}, your robot assistant. What would you like to know?", debugOn:false, logOn:false };
+let cfg = {...defaults};
+try{ cfg = {...defaults, ...JSON.parse(localStorage.getItem('akin-cfg')||'{}')}; }catch(e){}
+function saveCfg(){ try{ localStorage.setItem('akin-cfg', JSON.stringify(cfg)); }catch(e){} }
+
+let history = [];           // Claude conversation memory
+let speakingTimer = null;
+
+function setState(s, label){
+  document.body.dataset.state = s;
+  const el = $('#stateLabel');
+  el.dataset.state = s;
+  const NM = cfg.name.toUpperCase();
+  el.textContent = label || {
+    idle: cfg.wakeOn ? 'READY — SAY “'+NM+'” OR PRESS THE MIC' : 'READY — PRESS THE MIC AND ASK ME SOMETHING',
+    listening:'LISTENING…',
+    thinking:'THINKING…',
+    speaking: cfg.wakeOn ? 'SPEAKING — SAY “'+NM+'” TO INTERRUPT' : 'SPEAKING — PRESS STOP TO INTERRUPT'
+  }[s];
+}
+
+/* ---------------- UI: log bubbles ---------------- */
+let currentGroup = null;
+function addBubble(text, who, src, isErr){
+  const d = document.createElement('div');
+  d.className = 'bubble ' + who + (isErr?' err':'');
+  d.textContent = text;
+  if(src){ const s=document.createElement('span'); s.className='src'; s.textContent='source: '+src; d.appendChild(s); }
+  const log = $('#log');
+  // each question starts a new exchange group at the TOP; its answer joins the same group
+  if(who==='you' || !currentGroup || !log.contains(currentGroup)){
+    currentGroup = document.createElement('div');
+    currentGroup.className = 'exchange';
+    log.insertBefore(currentGroup, log.firstChild);
+  }
+  currentGroup.appendChild(d);
+  while(log.children.length > 4) log.removeChild(log.lastChild); // drop the oldest exchanges
+  log.scrollTop = 0;
+}
+
+/* ---------------- speech synthesis ---------------- */
+function loadVoices(){
+  const sel = $('#voiceSel');
+  const vs = speechSynthesis.getVoices().filter(v=>v.lang.startsWith('en'));
+  sel.innerHTML = '';
+  vs.forEach(v=>{
+    const o = document.createElement('option');
+    o.value = v.voiceURI; o.textContent = v.name + ' ('+v.lang+')';
+    if(v.voiceURI===cfg.voiceURI) o.selected = true;
+    sel.appendChild(o);
+  });
+}
+speechSynthesis.onvoiceschanged = loadVoices; loadVoices();
+
+function trimToSentence(text, maxLen){
+  if(text.length <= maxLen) return text;
+  const cut = text.slice(0, maxLen);
+  const lastEnd = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '));
+  return (lastEnd > maxLen*0.4 ? cut.slice(0, lastEnd+1) : cut.trim()+'…');
+}
+
+let ttsKeepAlive = null;
+function speak(text, onDone){
+  speechSynthesis.cancel();
+  clearInterval(ttsKeepAlive);
+  const spoken = trimToSentence(text.replace(/\{name\}/g, cfg.name), cfg.maxSpokenChars);
+  currentUtterText = spoken;
+  const u = new SpeechSynthesisUtterance(spoken);
+  const v = speechSynthesis.getVoices().find(v=>v.voiceURI===cfg.voiceURI);
+  if(v) u.voice = v;
+  u.rate = cfg.rate; u.pitch = cfg.pitch;
+  u.onstart = ()=>{
+    setState('speaking'); danceMouth(true); ensureWakeSoon();
+    // Chrome/ChromeOS bug: speechSynthesis silently stalls on long utterances
+    // (roughly 15s+) unless nudged. A periodic pause/resume keeps it talking.
+    clearInterval(ttsKeepAlive);
+    ttsKeepAlive = setInterval(()=>{
+      if(speechSynthesis.speaking){ speechSynthesis.pause(); speechSynthesis.resume(); }
+    }, 10000);
+  };
+  u.onend = u.onerror = ()=>{
+    clearInterval(ttsKeepAlive);
+    const natural = document.body.dataset.state === 'speaking'; // false if a wake word already barged in
+    currentUtterText = '';
+    if(natural){
+      setState('idle'); danceMouth(false);
+      // restart the wake session so the robot's own words (which may include
+      // its name) are cleared from the transcript before we trust it again
+      if(recRunning && recMode==='wake'){ try{ rec.abort(); }catch(e){} }
+      if(onDone) onDone();
+    }
+    ensureWakeSoon();
+  };
+  speechSynthesis.speak(u);
+}
+function danceMouth(on){
+  clearInterval(speakingTimer);
+  const bars = document.querySelectorAll('.mbar');
+  if(on){
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if(reduced){ bars.forEach(b=>b.style.transform='scaleY(.7)'); return; }
+    speakingTimer = setInterval(()=>bars.forEach(b=>b.style.transform='scaleY('+(0.2+Math.random()*0.8).toFixed(2)+')'),120);
+  } else bars.forEach(b=>b.style.transform='scaleY(.25)');
+}
+$('#stopBtn').onclick = ()=>{ clearInterval(ttsKeepAlive); speechSynthesis.cancel(); setState('idle'); danceMouth(false); };
+
+/* ---------------- speech recognition ---------------- */
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null;
+let finalizeTimer = null, heardBuf = '', recMode = 'query', recRunning = false;
+let lastJoined = '', queryCharBase = 0, currentUtterText = '', beepCtx = null, wakeTimer = null;
+let lastWakeActivity = 0;
+
+// Prefix match, not exact: with the speaker audible, the mic often picks up
+// a few trailing words of the robot's own voice bleeding in right after the
+// stop word (before playback actually cuts off), so "stop the mountains are"
+// should still count as "stop".
+const STOP_PATTERNS = [
+  /^(please\s+)?stop\b/, /^stop\s+that\b/, /^stop\s+please\b/,
+  /^be\s+quiet\b/, /^quiet\b/,
+  /^shh+\b/, /^shush\b/,
+  /^cancel\b/, /^never\s*mind\b/,
+  /^that'?s\s+enough\b/, /^enough\b/,
+  /^pause\b/
+];
+function isStopCommand(text){
+  const normalized = text.trim().toLowerCase().replace(/^[,.!?\s]+/,'');
+  return STOP_PATTERNS.some(re => re.test(normalized));
+}
+
+function beep(){
+  try{
+    beepCtx = beepCtx || new (window.AudioContext||window.webkitAudioContext)();
+    const o = beepCtx.createOscillator(), g = beepCtx.createGain();
+    o.connect(g); g.connect(beepCtx.destination);
+    o.frequency.value = 880;
+    g.gain.setValueAtTime(0.15, beepCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, beepCtx.currentTime + 0.2);
+    o.start(); o.stop(beepCtx.currentTime + 0.2);
+  }catch(e){}
+}
+
+if(SR){
+  rec = new SR();
+  rec.lang = 'en-US'; rec.interimResults = true; rec.maxAlternatives = 1; rec.continuous = true;
+  rec.onstart = ()=>{ recRunning = true; lastWakeActivity = Date.now(); dbg('recognition started', 'mode='+recMode); };
+  rec.onresult = e=>{
+    lastWakeActivity = Date.now();
+    lastJoined = Array.from(e.results).map(r=>r[0].transcript).join('');
+
+    if(recMode === 'wake'){
+      const t = lastJoined.toLowerCase(), nm = cfg.name.toLowerCase();
+      const idx = t.lastIndexOf(nm);
+      if(idx < 0) return;
+      // ignore the robot hearing itself say its own name through the speakers
+      if(document.body.dataset.state==='speaking' && currentUtterText.toLowerCase().includes(nm)) return;
+      const afterName = lastJoined.slice(idx + nm.length).replace(/^[,.!?\s]+/,'');
+
+      if(isStopCommand(afterName)){
+        // "Akin, stop" (or quiet/cancel/never mind/etc.) — halt playback only,
+        // don't treat the stop word itself as a question to answer.
+        dbg('wake word', 'stop command — halting playback, no query sent');
+        clearInterval(ttsKeepAlive); speechSynthesis.cancel(); danceMouth(false);
+        setState('idle');
+        try{ rec.stop(); }catch(e){}
+        recMode = 'wake'; heardBuf=''; lastJoined=''; queryCharBase=0;
+        return;
+      }
+
+      speechSynthesis.cancel(); danceMouth(false);
+      queryCharBase = idx + nm.length;
+      recMode = 'query';
+      heardBuf = afterName;
+      dbg('wake word', heardBuf ? 'name + query: "'+heardBuf+'"' : 'name only — waiting for the question');
+      if(!heardBuf) beep();
+      setState('listening', heardBuf ? 'HEARD: “'+heardBuf+'”' : 'YES?');
+      clearTimeout(finalizeTimer);
+      finalizeTimer = setTimeout(()=>{ try{ rec.stop(); }catch(err){} }, heardBuf ? cfg.pauseMs : Math.max(4500, cfg.pauseMs*3));
+      return;
+    }
+
+    // query mode: buffer everything after the wake word (or session start),
+    // and only finalize after ~1.4 s of real silence so mid-sentence pauses survive
+    heardBuf = lastJoined.slice(queryCharBase).replace(/^[,.!?\s]+/,'');
+    setState('listening', 'HEARD: “'+heardBuf+'”');
+    clearTimeout(finalizeTimer);
+    finalizeTimer = setTimeout(()=>{ try{ rec.stop(); }catch(err){} }, cfg.pauseMs);
+  };
+  rec.onerror = e=>{
+    if(e.error==='no-speech' || e.error==='aborted') return; // wake sessions idle out constantly — normal
+    if(e.error==='not-allowed'){
+      setState('idle');
+      addBubble('Microphone is blocked. Click the camera/mic icon in the address bar and allow the microphone, then try again.','bot',null,true);
+      return;
+    }
+    dbg('recognition error', e.error);
+    if(recMode==='query'){
+      setState('idle');
+      addBubble('I could not hear that. Try again closer to the microphone, or type your question below.','bot',null,true);
+    }
+  };
+  rec.onend = ()=>{
+    dbg('recognition ended', 'was mode='+recMode);
+    recRunning = false;
+    clearTimeout(finalizeTimer);
+    if(recMode === 'query'){
+      const q = heardBuf.trim();
+      heardBuf = ''; lastJoined = ''; queryCharBase = 0;
+      if(q && isStopCommand(q)){
+        // catches "Akin" ... (pause) ... "stop" said as a separate follow-up,
+        // which the wake-moment check alone can't see (the mode had already
+        // switched to "waiting for your question" before "stop" arrived)
+        dbg('stop command', '"'+q+'" — halting playback, no query sent');
+        clearInterval(ttsKeepAlive); speechSynthesis.cancel(); danceMouth(false);
+        setState('idle');
+      }else if(q){
+        dbg('heard (complete utterance)', '"'+q+'"'); handleQuery(q);
+      }else if(document.body.dataset.state==='listening') setState('idle');
+    }
+    ensureWakeSoon(); // hand the mic back to wake-word duty when appropriate
+  };
+}else{
+  $('#micBtn').disabled = true;
+  addBubble('Voice input is not available in this browser — use Chrome. You can still type questions below.','bot',null,true);
+}
+
+function startListening(){ // explicit start: mic button or spacebar
+  if(!rec) return;
+  speechSynthesis.cancel(); danceMouth(false);
+  clearTimeout(finalizeTimer);
+  heardBuf = '';
+  if(recRunning){ // a wake session is already live — repurpose it instead of restarting
+    recMode = 'query';
+    queryCharBase = lastJoined.length;
+    setState('listening');
+  }else{
+    recMode = 'query'; queryCharBase = 0; lastJoined = '';
+    try{ rec.start(); setState('listening'); }catch(e){}
+  }
+  // safety cap: never listen longer than 12 s total
+  finalizeTimer = setTimeout(()=>{ try{ rec.stop(); }catch(err){} }, 12000);
+}
+
+function ensureWake(){
+  if(!rec) return;
+  if(!cfg.wakeOn) return;
+  if(recRunning){ return; } // already listening — nothing to do
+  const s = document.body.dataset.state;
+  if(s !== 'idle' && s !== 'speaking'){ dbg('wake', 'not starting — busy ('+s+')'); return; }
+  recMode = 'wake'; heardBuf = ''; lastJoined = ''; queryCharBase = 0;
+  try{ rec.start(); }
+  catch(e){ dbg('wake start failed', e.message); }
+}
+function ensureWakeSoon(){ clearTimeout(wakeTimer); wakeTimer = setTimeout(ensureWake, 500); }
+// browsers may refuse mic before any interaction; retry on first click
+document.addEventListener('click', ()=>ensureWake(), {once:true});
+
+// Watchdog: Chrome has a known bug where continuous recognition can silently
+// stall (no error, no onend — just stops delivering results). If a wake
+// session has reported no activity for a while, force a clean restart.
+setInterval(()=>{
+  if(!cfg.wakeOn || !recRunning || recMode!=='wake') return;
+  if(Date.now() - lastWakeActivity > 25000){
+    dbg('wake watchdog', 'session looked stalled — restarting');
+    try{ rec.abort(); }catch(e){}
+    recRunning = false;
+    ensureWakeSoon();
+  }
+}, 10000);
+$('#micBtn').onclick = startListening;
+document.addEventListener('keydown', e=>{
+  if(e.code==='Space' && document.activeElement.tagName!=='INPUT' && !document.body.classList.contains('settings-open')){
+    e.preventDefault(); startListening();
+  }
+});
+$('#typedForm').onsubmit = e=>{
+  e.preventDefault();
+  const q = $('#typed').value.trim();
+  if(q){ $('#typed').value=''; handleQuery(q); }
+};
+
+/* ---------------- debug log ---------------- */
+const dbgLines = [];
+function dbg(label, data){
+  const t = new Date().toTimeString().slice(0,8);
+  let line = '['+t+'] '+label;
+  if(data !== undefined){
+    try{ line += '  '+(typeof data==='string' ? data : JSON.stringify(data)).slice(0,600); }catch(e){}
+  }
+  dbgLines.push(line);
+  if(dbgLines.length>300) dbgLines.shift();
+  if(cfg.debugOn){
+    const el = $('#dbgOut');
+    el.textContent = dbgLines.join('\n');
+    el.scrollTop = el.scrollHeight;
+  }
+  console.log('[Akin]', line);
+}
+$('#dbgCopy').onclick = async ()=>{
+  try{ await navigator.clipboard.writeText(dbgLines.join('\n')); $('#dbgCopy').textContent='COPIED ✓'; }
+  catch(e){ $('#dbgCopy').textContent='SELECT + CTRL+C'; const r=document.createRange(); r.selectNodeContents($('#dbgOut')); const s=getSelection(); s.removeAllRanges(); s.addRange(r); }
+  setTimeout(()=>$('#dbgCopy').textContent='COPY', 1800);
+};
+$('#dbgClear').onclick = ()=>{ dbgLines.length=0; $('#dbgOut').textContent=''; };
+function maskKey(url){ return url.replace(/(key|x-api-key)=[^&]+/gi,'$1=•••'); }
+
+/* ---------------- providers ---------------- */
+function cleanQuery(q){
+  let t = q.trim().replace(/[?.!]+$/,'');
+  const nameRe = new RegExp('^'+cfg.name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'[,\\s]+','i');
+  const strips = [
+    /^(hey|ok|okay|hi|hello)[,\s]+/i,
+    nameRe,
+    /^(robot|robbi|akin)[,\s]+/i,
+    /^please\s+/i,
+    /^i\s+(?:would\s+like|'?d\s+like|want|wanna|need)\s+(?:to\s+(?:know|learn|find\s+out)\s+)?(?:about\s+)?/i,
+    /^(what\s+can\s+you\s+tell\s+me\s+about|what\s+do\s+you\s+know\s+about|do\s+you\s+know\s+about)\s+/i,
+    /^(can|could|would|will|do)\s+you\s+(please\s+)?/i,
+    /^(tell|show)\s+me\s+(more\s+)?(about\s+)?/i,
+    /^(what|who|where|when|which)\s+(is|are|was|were)\s+(a\s+|an\s+|the\s+)?/i,
+    /^(what's|who's|where's)\s+(a\s+|an\s+|the\s+)?/i,
+    /^(search\s+for|look\s+up|find|define|explain|describe)\s+/i,
+    /^(about|regarding)\s+/i
+  ];
+  let changed = true;
+  while(changed){
+    changed = false;
+    for(const r of strips){ const n = t.replace(r,''); if(n !== t){ t = n; changed = true; } }
+  }
+  // last resort for phrasings we didn't anticipate: keep what follows "about"
+  const m = t.match(/\babout\s+(.{2,})$/i);
+  if(m && t.split(/\s+/).length > 4) t = m[1];
+  return t.trim() || q;
+}
+function getPath(obj, path){
+  return path.split('.').reduce((o,k)=> (o==null?undefined:o[k]), obj);
+}
+function jsonp(url){
+  return new Promise((resolve,reject)=>{
+    const cb = 'ddg_cb_'+Date.now();
+    const s = document.createElement('script');
+    let done = false;
+    window[cb] = d=>{ done=true; resolve(d); cleanup(); };
+    function cleanup(){ delete window[cb]; s.remove(); }
+    s.onerror = ()=>{ if(!done){ reject(new Error('network')); cleanup(); } };
+    s.src = url + '&callback=' + cb;
+    document.body.appendChild(s);
+    setTimeout(()=>{ if(!done){ reject(new Error('timeout')); cleanup(); } }, 9000);
+  });
+}
+
+async function askDDG(q){
+  const term = cleanQuery(q);
+  dbg('cleaned query', '"'+q+'" → "'+term+'"');
+  const ddgUrl = 'https://api.duckduckgo.com/?q='+encodeURIComponent(term)+'&format=json&no_html=1&skip_disambig=1';
+  dbg('DDG instant-answer request', ddgUrl);
+  try{
+    const d = await jsonp(ddgUrl);
+    dbg('DDG response fields', {AbstractText:!!d.AbstractText, Answer:!!d.Answer, Definition:!!d.Definition, RelatedTopics:(d.RelatedTopics||[]).length});
+    let a = d.AbstractText || d.Answer || d.Definition;
+    if(!a && d.RelatedTopics && d.RelatedTopics.length){
+      const t = d.RelatedTopics.find(t=>t.Text);
+      if(t) a = t.Text;
+    }
+    if(a){ dbg('DDG answered', a.slice(0,120)); return {text:a, src:'DuckDuckGo'}; }
+    dbg('DDG empty → falling back to Wikipedia');
+  }catch(e){ dbg('DDG failed', e.message); }
+  // fall back to Wikipedia
+  const osUrl = 'https://en.wikipedia.org/w/api.php?action=opensearch&limit=1&format=json&origin=*&search='+encodeURIComponent(term);
+  dbg('Wikipedia search request', osUrl);
+  const os = await fetch(osUrl).then(r=>r.json());
+  const title = os[1] && os[1][0];
+  dbg('Wikipedia matched title', title || '(none)');
+  if(!title) return {text:'I could not find anything about “'+term+'”. Try asking a different way.', src:'DuckDuckGo + Wikipedia'};
+  const sum = await fetch('https://en.wikipedia.org/api/rest_v1/page/summary/'+encodeURIComponent(title)).then(r=>r.json());
+  return {text: sum.extract || 'I found a page called '+title+' but it has no summary.', src:'Wikipedia'};
+}
+
+async function askClaude(q){
+  if(!cfg.claudeKey) throw new Error('Claude needs an API key. Open ⚙ Settings and paste one, or switch to DuckDuckGo (no key needed).');
+  history.push({role:'user', content:q});
+  history = history.slice(-8);
+  dbg('Claude request', {model:cfg.claudeModel, turns:history.length});
+  const r = await fetch('https://api.anthropic.com/v1/messages',{
+    method:'POST',
+    headers:{ 'content-type':'application/json', 'x-api-key':cfg.claudeKey,
+      'anthropic-version':'2023-06-01', 'anthropic-dangerous-direct-browser-access':'true' },
+    body: JSON.stringify({ model:cfg.claudeModel, max_tokens:300,
+      system:'You are '+cfg.name+', a friendly robot voice assistant. Your answers are read aloud, so reply in 1–3 short, clear, spoken-style sentences. No markdown, no lists.',
+      messages:history })
+  });
+  if(!r.ok){
+    history.pop();
+    dbg('Claude status', r.status);
+    if(r.status===401) throw new Error('That Claude API key was rejected. Check it in ⚙ Settings.');
+    throw new Error('Claude request failed ('+r.status+'). Check the key and internet connection.');
+  }
+  const d = await r.json();
+  const text = (d.content||[]).filter(c=>c.type==='text').map(c=>c.text).join(' ').trim();
+  history.push({role:'assistant', content:text});
+  return {text, src:'Claude ('+cfg.claudeModel.split('-').slice(0,2).join(' ')+')'};
+}
+
+async function askGoogle(q){
+  if(!cfg.gKey || !cfg.gCx) throw new Error('Google search needs an API key and engine ID. Open ⚙ Settings to add them, or switch to DuckDuckGo (no key needed).');
+  const url = 'https://www.googleapis.com/customsearch/v1?key='+encodeURIComponent(cfg.gKey)+'&cx='+encodeURIComponent(cfg.gCx)+'&num=3&q='+encodeURIComponent(q);
+  dbg('Google request', maskKey(url));
+  const r = await fetch(url);
+  dbg('Google status', r.status);
+  if(!r.ok) throw new Error('Google request failed ('+r.status+'). Check the key and engine ID in ⚙ Settings.');
+  const d = await r.json();
+  dbg('Google results', (d.items||[]).length);
+  if(!d.items || !d.items.length) return {text:'Google found no results for that.', src:'Google'};
+  const top = d.items[0];
+  return {text: top.title + '. ' + (top.snippet||'').replace(/\s+/g,' '), src:'Google — '+(top.displayLink||'')};
+}
+
+async function askCustom(q){
+  if(!cfg.customUrl) throw new Error('No custom URL is set. Open ⚙ Settings and add one, with {query} where the question goes.');
+  const url = cfg.customUrl.replace('{query}', encodeURIComponent(q));
+  dbg('Custom request', maskKey(url));
+  const r = await fetch(url);
+  dbg('Custom status', r.status);
+  if(!r.ok) throw new Error('The custom service replied with an error ('+r.status+').');
+  const raw = await r.text();
+  let text = raw;
+  try{
+    const j = JSON.parse(raw);
+    text = cfg.customPath ? getPath(j, cfg.customPath) : (typeof j==='string'? j : JSON.stringify(j));
+    if(text==null) throw 0;
+  }catch(e){ if(cfg.customPath) throw new Error('Could not find “'+cfg.customPath+'” in the reply. Check the answer field in ⚙ Settings.'); }
+  return {text:String(text).slice(0,800), src:'Custom service'};
+}
+
+async function askLocal(q){
+  if(!cfg.localUrl) throw new Error('Local AI needs a server address. Open ⚙ Settings and add one, like http://192.168.1.50:11434.');
+  let base = cfg.localUrl.replace(/\/+$/,'');
+  const url = /\/chat\/completions$/.test(base) ? base
+            : /\/v1$/.test(base) ? base + '/chat/completions'
+            : base + '/v1/chat/completions';
+  history.push({role:'user', content:q});
+  history = history.slice(-8);
+  dbg('Local AI request', {url:url, model:cfg.localModel||'(default)', turns:history.length});
+  const hdrs = {'content-type':'application/json'};
+  if(cfg.localKey) hdrs['authorization'] = 'Bearer '+cfg.localKey;
+  let r;
+  try{
+    r = await fetch(url, { method:'POST', headers:hdrs,
+      body: JSON.stringify({
+        model: cfg.localModel || 'default',
+        max_tokens: 300,
+        messages: [
+          {role:'system', content:'You are '+cfg.name+', a friendly robot voice assistant. Your answers are read aloud, so reply in 1-3 short, clear, spoken-style sentences. No markdown, no lists.'},
+          ...history
+        ]
+      })
+    });
+  }catch(e){
+    history.pop();
+    dbg('Local AI network error', e.message);
+    throw new Error('Could not reach the local AI server. Check the address, that the server is running, and that it allows requests from this page.');
+  }
+  dbg('Local AI status', r.status);
+  if(!r.ok){
+    history.pop();
+    if(r.status===404) throw new Error('The server answered 404 — check the address and model name in ⚙ Settings.');
+    if(r.status===401 || r.status===403) throw new Error('The server rejected the API key. Check it in ⚙ Settings.');
+    throw new Error('The local AI server replied with an error ('+r.status+').');
+  }
+  const d = await r.json();
+  const text = (d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content || '').trim();
+  if(!text){ history.pop(); throw new Error('The local AI server sent an empty reply.'); }
+  history.push({role:'assistant', content:text});
+  return {text, src:'Local AI'+(cfg.localModel?' ('+cfg.localModel+')':'')};
+}
+
+const providers = {ddg:askDDG, claude:askClaude, google:askGoogle, custom:askCustom, local:askLocal};
+
+function logConversation(record){
+  if(!cfg.logOn) return;
+  record.ts = new Date().toISOString();
+  record.provider = cfg.provider;
+  fetch('log', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(record)})
+    .then(r=>{ if(!r.ok) dbg('conversation log', 'server replied '+r.status+' — is akin-server.py serving this page?'); })
+    .catch(e=> dbg('conversation log failed', e.message+' — logging needs akin-server.py'));
+}
+
+async function handleQuery(q){
+  if(!q) return;
+  dbg('── query', '"'+q+'" via provider: '+cfg.provider);
+  addBubble(q,'you');
+  setState('thinking');
+  try{
+    const {text, src} = await providers[cfg.provider](q);
+    dbg('final answer ('+src+')', (text||'').slice(0,150));
+    addBubble(text,'bot',src);
+    logConversation({q:q, answer:text, source:src, ok:true});
+    speak(text);
+  }catch(err){
+    const msg = err.message || 'Something went wrong. Check the internet connection and settings.';
+    dbg('ERROR', msg);
+    addBubble(msg,'bot',null,true);
+    logConversation({q:q, answer:msg, source:'error', ok:false});
+    speak(msg);
+  }
+}
+
+/* ---------------- presence detection ---------------- */
+let camStream=null, cocoModel=null, detTimer=null;
+let lastSeen=0, lastGreet=0, wasPresent=false;
+const ABSENCE_MS=8000, GREET_COOLDOWN_MS=25000;
+
+function loadScript(src){
+  return new Promise((res,rej)=>{
+    const s=document.createElement('script');
+    s.src=src; s.onload=res; s.onerror=()=>rej(new Error('Could not download the vision model — check the internet connection.'));
+    document.head.appendChild(s);
+  });
+}
+
+async function startPresence(){
+  if(camStream) return;
+  try{
+    if(!window.tf) await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js');
+    if(!window.cocoSsd) await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
+    camStream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:320},height:{ideal:240},facingMode:'user'}});
+    const v=$('#cam'); v.srcObject=camStream; await v.play();
+    if(!cocoModel) cocoModel = await cocoSsd.load({base:'lite_mobilenet_v2'});
+    $('#camWrap').style.display='block';
+    lastSeen=0; wasPresent=false;
+    detTimer=setInterval(detectLoop,1000);
+  }catch(e){
+    stopPresence();
+    cfg.camOn=false; saveCfg();
+    const msg = e.name==='NotAllowedError'
+      ? 'Camera is blocked. Allow the camera in the address bar, then turn greeting back on in ⚙ Settings.'
+      : (e.message||'Could not start the camera.');
+    addBubble(msg,'bot',null,true);
+  }
+}
+
+function stopPresence(){
+  clearInterval(detTimer); detTimer=null;
+  if(camStream){ camStream.getTracks().forEach(t=>t.stop()); camStream=null; }
+  const v=$('#cam'); if(v) v.srcObject=null;
+  $('#camWrap').style.display='none';
+  $('#camWrap').classList.remove('person');
+}
+
+async function saveSnapshot(){
+  try{
+    const v = $('#cam');
+    if(!v || v.readyState < 2) return;
+    const c = document.createElement('canvas');
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    c.getContext('2d').drawImage(v, 0, 0);
+    const blob = await new Promise(res=>c.toBlob(res, 'image/jpeg', 0.8));
+    if(!blob) return;
+    const r = await fetch('snapshot', {method:'POST', headers:{'Content-Type':'image/jpeg'}, body: blob});
+    dbg('snapshot', r.ok ? 'saved on server ('+Math.round(blob.size/1024)+' KB)' : 'server replied '+r.status+' — is akin-server.py serving this page?');
+  }catch(e){
+    dbg('snapshot failed', e.message+' — photo saving needs the page served by akin-server.py');
+  }
+}
+
+async function detectLoop(){
+  if(!cocoModel || !camStream) return;
+  // don't scan (or greet) mid-conversation — saves CPU and avoids interrupting
+  if(document.body.dataset.state!=='idle') return;
+  const v=$('#cam');
+  if(v.readyState<2) return;
+  let person=false;
+  try{
+    const preds = await cocoModel.detect(v);
+    person = preds.some(p=>p.class==='person' && p.score>0.55);
+  }catch(e){ return; }
+  $('#camWrap').classList.toggle('person', person);
+  const now=Date.now();
+  if(person){
+    const isNewArrival = (now-lastSeen) > ABSENCE_MS;   // nobody was here for a while
+    lastSeen=now;
+    if(isNewArrival && !wasPresent && (now-lastGreet) > GREET_COOLDOWN_MS){
+      lastGreet=now; wasPresent=true;
+      if(cfg.snapOn) saveSnapshot();
+      speak(cfg.greeting, ()=>startListening());
+    }
+    wasPresent=true;
+  }else if((now-lastSeen) > ABSENCE_MS){
+    wasPresent=false;   // they left; the next arrival gets a greeting
+  }
+}
+
+/* ---------------- settings drawer ---------------- */
+function openDrawer(open){ document.body.classList.toggle('settings-open', open); }
+$('#gearBtn').onclick = ()=>{ fillForm(); openDrawer(true); };
+$('#closeDrawer').onclick = ()=>openDrawer(false);
+$('#overlay').onclick = ()=>openDrawer(false);
+document.addEventListener('keydown', e=>{ if(e.key==='Escape') openDrawer(false); });
+
+function selectProvider(p){
+  document.querySelectorAll('#providerRow .chip').forEach(c=>c.setAttribute('aria-pressed', c.dataset.p===p));
+  document.querySelectorAll('.provider-fields').forEach(f=>f.classList.toggle('active', f.dataset.p===p));
+}
+document.querySelectorAll('#providerRow .chip').forEach(c=> c.onclick = ()=>selectProvider(c.dataset.p));
+
+function fillForm(){
+  selectProvider(cfg.provider);
+  $('#botName').value = cfg.name; $('#wakeOn').checked = cfg.wakeOn;
+  $('#pauseMs').value = cfg.pauseMs; $('#pauseVal').textContent = (cfg.pauseMs/1000).toFixed(1);
+  $('#claudeKey').value = cfg.claudeKey; $('#claudeModel').value = cfg.claudeModel;
+  $('#gKey').value = cfg.gKey; $('#gCx').value = cfg.gCx;
+  $('#customUrl').value = cfg.customUrl; $('#customPath').value = cfg.customPath;
+  $('#localUrl').value = cfg.localUrl; $('#localModel').value = cfg.localModel; $('#localKey').value = cfg.localKey;
+  $('#camOn').checked = cfg.camOn; $('#greeting').value = cfg.greeting;
+  $('#snapOn').checked = cfg.snapOn;
+  $('#debugOn').checked = cfg.debugOn; $('#logOn').checked = cfg.logOn;
+  $('#rate').value = cfg.rate; $('#pitch').value = cfg.pitch;
+  $('#rateVal').textContent = Number(cfg.rate).toFixed(1);
+  $('#pitchVal').textContent = Number(cfg.pitch).toFixed(1);
+  $('#maxChars').value = cfg.maxSpokenChars;
+  $('#maxCharsVal').textContent = cfg.maxSpokenChars;
+  $('#maxCharsSec').textContent = Math.round(cfg.maxSpokenChars / 13 / cfg.rate);
+  loadVoices();
+}
+$('#rate').oninput = e=> $('#rateVal').textContent = Number(e.target.value).toFixed(1);
+$('#pitch').oninput = e=> $('#pitchVal').textContent = Number(e.target.value).toFixed(1);
+$('#maxChars').oninput = e=>{
+  $('#maxCharsVal').textContent = e.target.value;
+  $('#maxCharsSec').textContent = Math.round(Number(e.target.value) / 13 / Number($('#rate').value || 1));
+};
+$('#pauseMs').oninput = e=> $('#pauseVal').textContent = (Number(e.target.value)/1000).toFixed(1);
+
+$('#saveBtn').onclick = ()=>{
+  cfg.provider = document.querySelector('#providerRow .chip[aria-pressed=true]').dataset.p;
+  cfg.claudeKey = $('#claudeKey').value.trim();
+  cfg.claudeModel = $('#claudeModel').value;
+  cfg.gKey = $('#gKey').value.trim();
+  cfg.gCx = $('#gCx').value.trim();
+  cfg.customUrl = $('#customUrl').value.trim();
+  cfg.customPath = $('#customPath').value.trim();
+  cfg.localUrl = $('#localUrl').value.trim();
+  cfg.localModel = $('#localModel').value.trim();
+  cfg.localKey = $('#localKey').value.trim();
+  cfg.voiceURI = $('#voiceSel').value;
+  cfg.rate = Number($('#rate').value);
+  cfg.pitch = Number($('#pitch').value);
+  cfg.maxSpokenChars = Number($('#maxChars').value);
+  cfg.camOn = $('#camOn').checked;
+  cfg.snapOn = $('#snapOn').checked;
+  cfg.greeting = $('#greeting').value.trim() || defaults.greeting;
+  cfg.debugOn = $('#debugOn').checked;
+  cfg.logOn = $('#logOn').checked;
+  cfg.name = $('#botName').value.trim() || 'Akin';
+  cfg.pauseMs = Number($('#pauseMs').value);
+  const wakeWasOn = cfg.wakeOn;
+  cfg.wakeOn = $('#wakeOn').checked;
+  saveCfg(); history = [];
+  applyName();
+  if(cfg.wakeOn && !wakeWasOn){
+    dbg('wake word', 'enabled via settings — starting listening session');
+    ensureWake(); // start immediately, inside this click's user-gesture context
+  }else if(!cfg.wakeOn && recRunning && recMode==='wake'){
+    dbg('wake word', 'disabled via settings — stopping listening session');
+    try{ rec.abort(); }catch(e){}
+  }
+  openDrawer(false);
+  $('#dbgPanel').style.display = cfg.debugOn ? 'block' : 'none';
+  if(cfg.debugOn){ $('#dbgOut').textContent = dbgLines.join('\n'); }
+  if(cfg.camOn) startPresence(); else stopPresence();
+  speak('Settings saved. Ask me something!');
+};
+
+function applyName(){
+  document.title = cfg.name + ' — Talking Robot Assistant';
+  const h = document.querySelector('h1');
+  if(h && h.childNodes.length) h.childNodes[0].nodeValue = cfg.name.toUpperCase();
+  const sub = document.querySelector('h1 span');
+  if(sub) sub.textContent = 'autonomous knowledge interaction node · v' + APP_VERSION;
+  document.querySelectorAll('.nm-ex').forEach(el => el.textContent = cfg.name);
+  if(document.body.dataset.state==='idle') setState('idle'); // refresh the label text
+}
+
+fillForm();
+applyName();
+dbg('app version', APP_VERSION);
+$('#dbgPanel').style.display = cfg.debugOn ? 'block' : 'none';
+if(cfg.camOn) startPresence();
+ensureWakeSoon();
+</script>
+</body>
+</html>

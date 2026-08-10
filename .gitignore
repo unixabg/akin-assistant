@@ -1,0 +1,28 @@
+# akin-assistant — runtime data (never commit)
+conversations/
+snapshots/
+
+# scratch / temp working folders
+scratch/
+temp/
+tmp/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# OS cruft
+.DS_Store
+Thumbs.db
+
+# editor/IDE
+.vscode/
+.idea/
+*.swp
+
+# local secrets, just in case a key ever ends up in a file instead of localStorage
+.env
+*.key
