@@ -18,9 +18,27 @@
   You should have received a copy of the GNU General Public License
   along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-  Version 2.9.0  (keep in sync with APP_VERSION in the script below; bump on every edit)
+  Version 3.0.1  (keep in sync with APP_VERSION in the script below; bump on every edit)
 
   Changelog:
+    3.0.1  Verified the 3.0.0 web search change against Anthropic's official
+           docs and corrected two issues found: the "web search disabled"
+           error is actually HTTP 400 with a message, not 403 as originally
+           guessed (403 would never have fired); and added max_uses:3 as a
+           cost/runaway-search cap, since a single request can otherwise
+           trigger multiple searches. Also asked Claude not to narrate that
+           it's searching, since official example output shows it sometimes
+           does, which read oddly out loud.
+    3.0.0  The Claude provider can now use Anthropic's web search tool, so it
+           can answer live questions (weather, news, current events) instead
+           of only what the model already knew. No login required — same
+           API key as before, billed per search in addition to normal usage.
+           The answer source label shows "+ web search" when it was used.
+    2.9.1  Removed "pause" from the stop-word list — it only ever fully
+           stopped playback (same as "stop"/"cancel"), which is misleading
+           since "pause" implies you could resume. No real pause/resume
+           exists yet, so the word was dropped rather than the behavior
+           overstated.
     2.9.0  Fixed "stop" not being recognized when said as a separate
            follow-up after the name (e.g. "Akin" ... pause ... "stop"). The
            stop check only ran at the moment the wake word was detected;
@@ -320,7 +338,7 @@ input[type=range]{width:100%}
         <option value="claude-haiku-4-5-20251001">Claude Haiku (fast, cheapest)</option>
         <option value="claude-sonnet-4-6">Claude Sonnet (smarter)</option>
       </select>
-      <p>Full conversational AI — understands anything and remembers the chat. Needs a paid API key from console.anthropic.com. The key is stored only in this browser; use on trusted machines.</p>
+      <p>Full conversational AI with memory, and can search the web for current information (weather, news, live events) when a question needs it. Needs a paid API key from console.anthropic.com — web search is billed per use in addition to normal usage. The key is stored only in this browser; use on trusted machines.</p>
     </div>
 
     <div class="provider-fields" data-p="google">
@@ -399,7 +417,7 @@ input[type=range]{width:100%}
 
 <script>
 /* ---------------- state & settings ---------------- */
-const APP_VERSION = '2.9.0'; // bump on every edit; mirror in the header comment
+const APP_VERSION = '3.0.1'; // bump on every edit; mirror in the header comment
 const $ = s => document.querySelector(s);
 const defaults = { provider:'ddg', claudeKey:'', claudeModel:'claude-haiku-4-5-20251001',
   gKey:'', gCx:'',
@@ -529,8 +547,7 @@ const STOP_PATTERNS = [
   /^be\s+quiet\b/, /^quiet\b/,
   /^shh+\b/, /^shush\b/,
   /^cancel\b/, /^never\s*mind\b/,
-  /^that'?s\s+enough\b/, /^enough\b/,
-  /^pause\b/
+  /^that'?s\s+enough\b/, /^enough\b/
 ];
 function isStopCommand(text){
   const normalized = text.trim().toLowerCase().replace(/^[,.!?\s]+/,'');
@@ -789,25 +806,32 @@ async function askClaude(q){
   if(!cfg.claudeKey) throw new Error('Claude needs an API key. Open ⚙ Settings and paste one, or switch to DuckDuckGo (no key needed).');
   history.push({role:'user', content:q});
   history = history.slice(-8);
-  dbg('Claude request', {model:cfg.claudeModel, turns:history.length});
+  dbg('Claude request', {model:cfg.claudeModel, turns:history.length, webSearch:true});
   const r = await fetch('https://api.anthropic.com/v1/messages',{
     method:'POST',
     headers:{ 'content-type':'application/json', 'x-api-key':cfg.claudeKey,
       'anthropic-version':'2023-06-01', 'anthropic-dangerous-direct-browser-access':'true' },
-    body: JSON.stringify({ model:cfg.claudeModel, max_tokens:300,
-      system:'You are '+cfg.name+', a friendly robot voice assistant. Your answers are read aloud, so reply in 1–3 short, clear, spoken-style sentences. No markdown, no lists.',
+    body: JSON.stringify({ model:cfg.claudeModel, max_tokens:400,
+      system:'You are '+cfg.name+', a friendly robot voice assistant. Your answers are read aloud, so reply in 1–3 short, clear, spoken-style sentences. No markdown, no lists. Don\'t narrate that you\'re searching — just give the answer. Use web search when the question needs current or real-time information (weather, news, prices, live events); answer from what you already know otherwise.',
+      tools:[{ type:'web_search_20250305', name:'web_search', max_uses:3 }],
       messages:history })
   });
   if(!r.ok){
     history.pop();
-    dbg('Claude status', r.status);
+    let apiMsg = '';
+    try{ apiMsg = (await r.json())?.error?.message || ''; }catch(e){}
+    dbg('Claude status', {status:r.status, message:apiMsg});
     if(r.status===401) throw new Error('That Claude API key was rejected. Check it in ⚙ Settings.');
+    if(r.status===400 && /web[\s_]?search/i.test(apiMsg)) throw new Error('Web search is disabled for this Claude API key\'s organization. Enable it in the Claude Console privacy settings, or switch providers.');
     throw new Error('Claude request failed ('+r.status+'). Check the key and internet connection.');
   }
   const d = await r.json();
-  const text = (d.content||[]).filter(c=>c.type==='text').map(c=>c.text).join(' ').trim();
+  const blocks = d.content || [];
+  const text = blocks.filter(c=>c.type==='text').map(c=>c.text).join(' ').trim();
+  const usedSearch = blocks.some(c=>c.type==='server_tool_use' || c.type==='web_search_tool_result');
+  dbg('Claude web search used', usedSearch);
   history.push({role:'assistant', content:text});
-  return {text, src:'Claude ('+cfg.claudeModel.split('-').slice(0,2).join(' ')+')'};
+  return {text, src:'Claude ('+cfg.claudeModel.split('-').slice(0,2).join(' ')+(usedSearch?' + web search':'')+')'};
 }
 
 async function askGoogle(q){
