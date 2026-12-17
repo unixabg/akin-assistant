@@ -18,9 +18,14 @@
   You should have received a copy of the GNU General Public License
   along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-  Version 3.1.1  (keep in sync with APP_VERSION in the script below; bump on every edit)
+  Version 3.2.0  (keep in sync with APP_VERSION in the script below; bump on every edit)
 
   Changelog:
+    3.2.0  Answers can show where they really came from. The Custom URL provider
+           has a new optional "Source field" (e.g. trail) read from the JSON reply,
+           and the Local AI provider shows a provenance trail when the server
+           sends one (the Librarian does, as "librarian.trail"). The source text
+           is also saved in conversation logs. Long source labels are trimmed.
     3.1.1  Fixed a race condition where Akin would greet someone but then not
            actually be listening for their reply. The greeting-to-listening
            handoff called startListening() immediately after requesting the
@@ -371,7 +376,9 @@ input[type=range]{width:100%}
       <input type="text" id="customUrl" placeholder="https://example.com/api?q={query}">
       <label class="label" for="customPath">Answer field in JSON reply (optional, e.g. data.answer)</label>
       <input type="text" id="customPath" placeholder="leave blank for plain text">
-      <p>Sends a GET request to your own service and speaks the reply. If the reply is JSON, give the path to the text field; otherwise the raw text is read aloud.</p>
+      <label class="label" for="customSrcPath">Source field in JSON reply (optional, e.g. trail)</label>
+      <input type="text" id="customSrcPath" placeholder="leave blank to show “Custom service”">
+      <p>Sends a GET request to your own service and speaks the reply. If the reply is JSON, give the path to the text field; otherwise the raw text is read aloud. If the reply also says where the answer came from, give that field's path and it is shown under the answer (not spoken).</p>
     </div>
 
     <div class="provider-fields" data-p="local">
@@ -437,11 +444,11 @@ input[type=range]{width:100%}
 
 <script>
 /* ---------------- state & settings ---------------- */
-const APP_VERSION = '3.1.1'; // bump on every edit; mirror in the header comment
+const APP_VERSION = '3.2.0'; // bump on every edit; mirror in the header comment
 const $ = s => document.querySelector(s);
 const defaults = { provider:'ddg', claudeKey:'', claudeModel:'claude-haiku-4-5-20251001',
   gKey:'', gCx:'',
-  customUrl:'', customPath:'',
+  customUrl:'', customPath:'', customSrcPath:'',
   voiceURI:'', rate:1, pitch:1.1,
   name:'Akin', wakeOn:false, pauseMs:1400, maxSpokenChars:2500,
   localUrl:'', localModel:'', localKey:'',
@@ -800,6 +807,11 @@ function cleanQuery(q){
 function getPath(obj, path){
   return path.split('.').reduce((o,k)=> (o==null?undefined:o[k]), obj);
 }
+// Source labels are shown, never spoken; keep them to a readable length.
+function shortSrc(s){
+  s = String(s).replace(/\s+/g,' ').trim();
+  return s.length > 300 ? s.slice(0,297)+'…' : s;
+}
 function jsonp(url){
   return new Promise((resolve,reject)=>{
     const cb = 'ddg_cb_'+Date.now();
@@ -895,13 +907,18 @@ async function askCustom(q){
   dbg('Custom status', r.status);
   if(!r.ok) throw new Error('The custom service replied with an error ('+r.status+').');
   const raw = await r.text();
-  let text = raw;
+  let text = raw, src = 'Custom service';
   try{
     const j = JSON.parse(raw);
     text = cfg.customPath ? getPath(j, cfg.customPath) : (typeof j==='string'? j : JSON.stringify(j));
     if(text==null) throw 0;
+    if(cfg.customSrcPath){
+      const s = getPath(j, cfg.customSrcPath);
+      if(s!=null && String(s).trim()) src = shortSrc(s);
+      else dbg('Custom source field', '“'+cfg.customSrcPath+'” not found in reply — showing “Custom service”');
+    }
   }catch(e){ if(cfg.customPath) throw new Error('Could not find “'+cfg.customPath+'” in the reply. Check the answer field in ⚙ Settings.'); }
-  return {text:String(text).slice(0,800), src:'Custom service'};
+  return {text:String(text).slice(0,800), src};
 }
 
 async function askLocal(q){
@@ -943,7 +960,9 @@ async function askLocal(q){
   const text = (d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content || '').trim();
   if(!text){ history.pop(); throw new Error('The local AI server sent an empty reply.'); }
   history.push({role:'assistant', content:text});
-  return {text, src:'Local AI'+(cfg.localModel?' ('+cfg.localModel+')':'')};
+  // Servers that report provenance (the Librarian sends librarian.trail) get it shown under the answer.
+  const trail = d.librarian && d.librarian.trail;
+  return {text, src: trail ? shortSrc(trail) : 'Local AI'+(cfg.localModel?' ('+cfg.localModel+')':'')};
 }
 
 const providers = {ddg:askDDG, claude:askClaude, google:askGoogle, custom:askCustom, local:askLocal};
@@ -1085,6 +1104,7 @@ function fillForm(){
   $('#claudeKey').value = cfg.claudeKey; $('#claudeModel').value = cfg.claudeModel;
   $('#gKey').value = cfg.gKey; $('#gCx').value = cfg.gCx;
   $('#customUrl').value = cfg.customUrl; $('#customPath').value = cfg.customPath;
+  $('#customSrcPath').value = cfg.customSrcPath;
   $('#localUrl').value = cfg.localUrl; $('#localModel').value = cfg.localModel; $('#localKey').value = cfg.localKey;
   $('#camOn').checked = cfg.camOn; $('#greeting').value = cfg.greeting;
   $('#snapOn').checked = cfg.snapOn;
@@ -1114,6 +1134,7 @@ $('#saveBtn').onclick = ()=>{
   cfg.gCx = $('#gCx').value.trim();
   cfg.customUrl = $('#customUrl').value.trim();
   cfg.customPath = $('#customPath').value.trim();
+  cfg.customSrcPath = $('#customSrcPath').value.trim();
   cfg.localUrl = $('#localUrl').value.trim();
   cfg.localModel = $('#localModel').value.trim();
   cfg.localKey = $('#localKey').value.trim();
