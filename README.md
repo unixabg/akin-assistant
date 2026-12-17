@@ -13,7 +13,7 @@ Say the wake word, ask a question out loud (or type it), and Akin answers — sp
   - **DuckDuckGo + Wikipedia** (default) — free, no key, good for encyclopedic questions.
   - **Claude** — full conversational AI with memory. Needs an Anthropic API key.
   - **Google** — Programmable Search results. Needs a Google API key + search engine ID.
-  - **Custom URL** — point it at anything that returns text or JSON, including your own search/AI proxy (see `ddg-worker-v5.js` for a Cloudflare Worker example that combines real search with free AI). If the JSON reply also says where the answer came from, set the optional source field and it's shown under each answer (for example `trail` with the Librarian, an offline library assistant that cites its sources).
+  - **Custom URL** — point it at anything that returns text or JSON, including your own search/AI proxy (see `ddg-worker-v5.js` for a Cloudflare Worker example that combines real search with free AI). If the JSON reply also says where the answer came from, set the optional source field and it's shown under each answer (for example `trail` with [the Librarian](https://github.com/unixabg/the-librarian), an offline library assistant that cites its sources).
   - **Local AI** — talk to any OpenAI-compatible server on your own network (Ollama, LM Studio, llama.cpp, vLLM).
 - **Presence greeting** — optional on-device person detection (TensorFlow.js, runs locally, no video ever uploaded) greets people who walk up and opens the mic for them.
 - **Debug log** — a toggle in Settings shows exactly what was heard, how it was cleaned up, which URLs were called, and what came back. Useful for diagnosing anything that misbehaves.
