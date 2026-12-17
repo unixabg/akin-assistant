@@ -18,9 +18,26 @@
   You should have received a copy of the GNU General Public License
   along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-  Version 3.0.1  (keep in sync with APP_VERSION in the script below; bump on every edit)
+  Version 3.1.1  (keep in sync with APP_VERSION in the script below; bump on every edit)
 
   Changelog:
+    3.1.1  Fixed a race condition where Akin would greet someone but then not
+           actually be listening for their reply. The greeting-to-listening
+           handoff called startListening() immediately after requesting the
+           wake session abort, but that abort completes asynchronously — so
+           startListening() saw a stale "still running" flag, assumed a live
+           session existed, and skipped starting a new one. A moment later
+           the real abort completed, saw nothing was said, and silently
+           reverted to idle — all within a fraction of a second, before the
+           person had a chance to speak. Fixed by waiting for the abort to
+           genuinely finish before handing off. Verified with a simulation
+           reproducing the old failure and confirming the fix under the same
+           timing.
+    3.1.0  Added an option to automatically clear the on-screen exchange log
+           when presence detection notices the person has left — so the next
+           person at the kiosk doesn't see the previous conversation. Off by
+           default alongside the presence feature itself; only applies while
+           camera-based greeting is enabled.
     3.0.1  Verified the 3.0.0 web search change against Anthropic's official
            docs and corrected two issues found: the "web search disabled"
            error is actually HTTP 400 with a message, not 403 as originally
@@ -396,12 +413,15 @@ input[type=range]{width:100%}
     <label class="label" for="greeting">Greeting phrase</label>
     <input type="text" id="greeting" placeholder="Hi there! I'm {name}. What would you like to know?">
     <label class="check" style="margin-top:10px"><input type="checkbox" id="snapOn"> Save a photo of who it greets</label>
+    <label class="check" style="margin-top:10px"><input type="checkbox" id="clearOnLeave"> Clear the on-screen chat when they walk away</label>
     <p style="font-size:.75rem;color:var(--muted);line-height:1.5;margin-top:8px">
       Uses the webcam with an on-device AI model (TensorFlow.js) — video is analyzed locally and never uploaded.
       When someone new appears, the robot says the greeting and opens the microphone so they can reply.
       A small preview in the corner shows whenever the camera is on. First start downloads the model (~6&nbsp;MB), so give it a few seconds.
       The photo option needs the page to be served by akin-server.py; each greeting saves one frame to the server's
       snapshots folder on your own machine. If people will be photographed, tell them — especially kids.
+      The screen-clearing option wipes the visible transcript once nobody's been in frame for a few seconds, so the
+      next visitor doesn't see the previous person's questions — recorded logs (if enabled above) are unaffected.
     </p>
   </fieldset>
 
@@ -417,7 +437,7 @@ input[type=range]{width:100%}
 
 <script>
 /* ---------------- state & settings ---------------- */
-const APP_VERSION = '3.0.1'; // bump on every edit; mirror in the header comment
+const APP_VERSION = '3.1.1'; // bump on every edit; mirror in the header comment
 const $ = s => document.querySelector(s);
 const defaults = { provider:'ddg', claudeKey:'', claudeModel:'claude-haiku-4-5-20251001',
   gKey:'', gCx:'',
@@ -425,7 +445,7 @@ const defaults = { provider:'ddg', claudeKey:'', claudeModel:'claude-haiku-4-5-2
   voiceURI:'', rate:1, pitch:1.1,
   name:'Akin', wakeOn:false, pauseMs:1400, maxSpokenChars:2500,
   localUrl:'', localModel:'', localKey:'',
-  camOn:false, snapOn:false, greeting:"Hi there! I'm {name}, your robot assistant. What would you like to know?", debugOn:false, logOn:false };
+  camOn:false, snapOn:false, clearOnLeave:false, greeting:"Hi there! I'm {name}, your robot assistant. What would you like to know?", debugOn:false, logOn:false };
 let cfg = {...defaults};
 try{ cfg = {...defaults, ...JSON.parse(localStorage.getItem('akin-cfg')||'{}')}; }catch(e){}
 function saveCfg(){ try{ localStorage.setItem('akin-cfg', JSON.stringify(cfg)); }catch(e){} }
@@ -463,6 +483,12 @@ function addBubble(text, who, src, isErr){
   currentGroup.appendChild(d);
   while(log.children.length > 4) log.removeChild(log.lastChild); // drop the oldest exchanges
   log.scrollTop = 0;
+}
+
+function clearLog(reason){
+  $('#log').innerHTML = '';
+  currentGroup = null;
+  dbg('privacy', 'on-screen log cleared — '+reason);
 }
 
 /* ---------------- speech synthesis ---------------- */
@@ -511,10 +537,18 @@ function speak(text, onDone){
     currentUtterText = '';
     if(natural){
       setState('idle'); danceMouth(false);
-      // restart the wake session so the robot's own words (which may include
-      // its name) are cleared from the transcript before we trust it again
-      if(recRunning && recMode==='wake'){ try{ rec.abort(); }catch(e){} }
-      if(onDone) onDone();
+      if(recRunning && recMode==='wake'){
+        // Don't call onDone (e.g. startListening) right away — rec.abort()
+        // hasn't actually finished yet at this point, so a synchronous call
+        // races the still-live session and can silently fail to start
+        // listening. Defer it to the recognizer's own onend, which fires
+        // once the abort genuinely completes.
+        pendingAfterAbort = onDone || null;
+        try{ rec.abort(); }
+        catch(e){ pendingAfterAbort = null; if(onDone) onDone(); }
+      }else if(onDone){
+        onDone();
+      }
     }
     ensureWakeSoon();
   };
@@ -534,7 +568,7 @@ $('#stopBtn').onclick = ()=>{ clearInterval(ttsKeepAlive); speechSynthesis.cance
 /* ---------------- speech recognition ---------------- */
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let rec = null;
-let finalizeTimer = null, heardBuf = '', recMode = 'query', recRunning = false;
+let finalizeTimer = null, heardBuf = '', recMode = 'query', recRunning = false, pendingAfterAbort = null;
 let lastJoined = '', queryCharBase = 0, currentUtterText = '', beepCtx = null, wakeTimer = null;
 let lastWakeActivity = 0;
 
@@ -629,7 +663,12 @@ if(SR){
     dbg('recognition ended', 'was mode='+recMode);
     recRunning = false;
     clearTimeout(finalizeTimer);
-    if(recMode === 'query'){
+    if(pendingAfterAbort){
+      // the abort we deliberately requested (to hand off to a fresh
+      // listening session) has now genuinely completed — safe to proceed
+      const cb = pendingAfterAbort; pendingAfterAbort = null;
+      cb();
+    }else if(recMode === 'query'){
       const q = heardBuf.trim();
       heardBuf = ''; lastJoined = ''; queryCharBase = 0;
       if(q && isStopCommand(q)){
@@ -1019,7 +1058,10 @@ async function detectLoop(){
     }
     wasPresent=true;
   }else if((now-lastSeen) > ABSENCE_MS){
-    wasPresent=false;   // they left; the next arrival gets a greeting
+    if(wasPresent){
+      wasPresent=false;   // they left; the next arrival gets a greeting
+      if(cfg.clearOnLeave) clearLog('person left the frame');
+    }
   }
 }
 
@@ -1046,6 +1088,7 @@ function fillForm(){
   $('#localUrl').value = cfg.localUrl; $('#localModel').value = cfg.localModel; $('#localKey').value = cfg.localKey;
   $('#camOn').checked = cfg.camOn; $('#greeting').value = cfg.greeting;
   $('#snapOn').checked = cfg.snapOn;
+  $('#clearOnLeave').checked = cfg.clearOnLeave;
   $('#debugOn').checked = cfg.debugOn; $('#logOn').checked = cfg.logOn;
   $('#rate').value = cfg.rate; $('#pitch').value = cfg.pitch;
   $('#rateVal').textContent = Number(cfg.rate).toFixed(1);
@@ -1080,6 +1123,7 @@ $('#saveBtn').onclick = ()=>{
   cfg.maxSpokenChars = Number($('#maxChars').value);
   cfg.camOn = $('#camOn').checked;
   cfg.snapOn = $('#snapOn').checked;
+  cfg.clearOnLeave = $('#clearOnLeave').checked;
   cfg.greeting = $('#greeting').value.trim() || defaults.greeting;
   cfg.debugOn = $('#debugOn').checked;
   cfg.logOn = $('#logOn').checked;
